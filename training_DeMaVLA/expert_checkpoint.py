@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -74,10 +77,60 @@ def prepare_expert(policy, settings: dict) -> None:
     print(f"Expert LoRA: {len(names)} projections; VLM and expert base frozen")
 
 
+def _rotate_checkpoints(latest: Path, limit: int) -> None:
+    """Keep the just-published checkpoint and up to limit-1 older native saves."""
+    match = re.fullmatch(r"checkpoint-([0-9]+)", latest.name)
+    if not limit or not match:
+        return
+    step = int(match[1])
+    older = []
+    for path in latest.parent.glob("checkpoint-*"):
+        candidate = re.fullmatch(r"checkpoint-([0-9]+)", path.name)
+        if not candidate or int(candidate[1]) >= step:
+            continue
+        if path.is_symlink() or not path.is_dir():
+            continue
+        # Do not treat unrelated output or incomplete copies as native saves.
+        if not all(
+            (path / name).is_file()
+            for name in (
+                "adapter_model.safetensors",
+                "action_heads.safetensors",
+                "training_config.json",
+                "trainer_state.pt",
+                STATS,
+            )
+        ):
+            continue
+        try:
+            read_settings(path)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        older.append((int(candidate[1]), path))
+    for _, path in sorted(older, reverse=True)[limit - 1 :]:
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            warnings.warn(
+                f"Could not remove old checkpoint {path}: {exc}", stacklevel=2
+            )
+        else:
+            print(f"Removed old checkpoint {path}", flush=True)
+
+
 def save_checkpoint(
-    directory: Path, policy, settings: dict, training: dict, stats: bytes, state: dict
+    directory: Path,
+    policy,
+    settings: dict,
+    training: dict,
+    stats: bytes,
+    state: dict,
+    *,
+    save_total_limit: int = 0,
 ) -> None:
-    """Publish a complete checkpoint atomically without saving the 7B base."""
+    """Publish a complete checkpoint atomically before pruning any older saves."""
+    if save_total_limit < 0:
+        raise ValueError("save_total_limit must be non-negative")
     directory.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=directory.parent) as tmp:
         out = Path(tmp) / "checkpoint"
@@ -93,6 +146,7 @@ def save_checkpoint(
         (out / STATS).write_bytes(stats)
         torch.save(state, out / "trainer_state.pt")
         out.rename(directory)
+    _rotate_checkpoints(directory, save_total_limit)
 
 
 def read_settings(directory: Path) -> dict:

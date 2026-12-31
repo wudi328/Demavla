@@ -43,6 +43,7 @@ DEFAULTS = {
     },
     "checkpoint": {
         "save_steps": 500,
+        "save_total_limit": 1,
         "output_dir": Path("../checkpoints/demavla_hex_expert_lora"),
     },
 }
@@ -135,6 +136,8 @@ def parse_args(argv=None):
         parser.error(
             "Steps, batch sizes, rank, alpha, learning rates and max_grad_norm must be positive"
         )
+    if args.save_total_limit < 0:
+        parser.error("save_total_limit must be >= 0 (0 keeps all checkpoints)")
     if min(args.workers, args.weight_decay) < 0 or not (
         0 <= args.warmup_ratio < 1 and 0 <= args.dropout < 1
     ):
@@ -171,7 +174,15 @@ def training_settings(args, frames):
     settings = {
         k: str(v.resolve()) if isinstance(v, Path) else v
         for k, v in vars(args).items()
-        if k not in ("resume", "output", "workers", "save_steps", "print_config")
+        if k
+        not in (
+            "resume",
+            "output",
+            "workers",
+            "save_steps",
+            "save_total_limit",
+            "print_config",
+        )
     }
     return {**settings, "frames": frames}
 
@@ -399,6 +410,7 @@ def run(args):
                     "cpu_rng": torch.get_rng_state(),
                     "cuda_rng": torch.cuda.get_rng_state(),
                 },
+                save_total_limit=args.save_total_limit,
             )
             print(f"Saved {path}", flush=True)
 

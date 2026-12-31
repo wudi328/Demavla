@@ -4,6 +4,7 @@ import copy
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -80,6 +81,14 @@ class TestHexConfig(unittest.TestCase):
         self.assertEqual((args.rank, args.save_steps, args.batch_size), (8, 3, 4))
         self.assertEqual(args.weight_decay, 0.03)
 
+    def test_retention_precedence(self):
+        config = "checkpoint: {save_total_limit: 3}"
+        self.assertEqual(self.parse("").save_total_limit, 1)
+        self.assertEqual(self.parse(config).save_total_limit, 3)
+        self.assertEqual(
+            self.parse(config, "--save-total-limit", "0").save_total_limit, 0
+        )
+
     def test_invalid_values(self):
         from contextlib import redirect_stderr
         from io import StringIO
@@ -91,6 +100,7 @@ class TestHexConfig(unittest.TestCase):
             "model: {freeze_backbone: false}",
             "training: {lr: .nan}",
             "training: {batc_size: 7}",
+            "checkpoint: {save_total_limit: -1}",
         ]:
             with (
                 self.subTest(invalid=invalid),
@@ -109,9 +119,61 @@ class TestHexConfig(unittest.TestCase):
         self.assertEqual(resume_settings(old), settings)
         args.workers = 0
         args.save_steps = 1
+        args.save_total_limit = 0
         self.assertEqual(training_settings(args, 123), settings)
         args.warmup_ratio = 0.3
         self.assertNotEqual(training_settings(args, 123), settings)
+
+
+class TestCheckpointRetention(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.policy = tiny_policy()
+        prepare_expert(self.policy, {"rank": 2})
+
+    def save(self, step, limit):
+        path = self.root / f"checkpoint-{step}"
+        save_checkpoint(
+            path,
+            self.policy,
+            {"rank": 2},
+            {},
+            b"{}",
+            {"step": step},
+            save_total_limit=limit,
+        )
+        return path
+
+    def test_rotation_by_step_and_scope(self):
+        first = self.save(9, 0)
+        second = self.save(10, 0)
+        self.assertTrue(first.is_dir())
+        third = self.save(100, 2)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.is_dir())
+        unrelated = self.root / "checkpoint-1"
+        unrelated.mkdir()
+        link = self.root / "checkpoint-2"
+        link.symlink_to(third, target_is_directory=True)
+        latest = self.save(101, 1)
+        self.assertFalse(second.exists())
+        self.assertFalse(third.exists())
+        self.assertTrue(unrelated.is_dir())
+        self.assertTrue(link.is_symlink())
+        restore_weights(latest, self.policy)
+        self.assertTrue((latest / "trainer_state.pt").is_file())
+
+    def test_failed_save_preserves_last_checkpoint(self):
+        first = self.save(1, 1)
+        with (
+            patch("torch.save", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
+            self.save(2, 1)
+        self.assertEqual(list(self.root.iterdir()), [first])
+        restore_weights(first, self.policy)
 
 
 class TestExpertLoRA(unittest.TestCase):
