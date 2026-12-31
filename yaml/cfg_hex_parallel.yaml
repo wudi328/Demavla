@@ -1,4 +1,16 @@
-# Run from the DeMaVLA repository root. Keep root a list for meanstd routing.
+# HEX 平行两折 · Action Expert LoRA（A2）
+# 路径相对于 DeMaVLA 仓库根目录。优先级：命令行 > 显式路径环境变量 > YAML > Python 默认值。
+# 使用 bash scripts/aloha/train_DeMaVLA_hex_lora.sh --print-config 查看最终配置。
+# A2 固定要求：冻结主干和视觉、截断梯度、训练五个动作头、14 维绝对动作、50 步、AdamW、BF16。
+# 这些固定项会校验，不支持的值会报错，不会自动切换为全参数训练。
+model:
+  base: ../models/DeMaVLA/pretrain
+  qwen: ../models/Qwen3-VL-4B-Instruct
+  freeze_backbone: true
+  freeze_vision: true
+  stop_gradient: true
+
+# root 保持列表格式，确保加载指定的 meanstd 统计量。
 dataset:
   root:
     - ../datasets/hex_towel_parallel
@@ -9,4 +21,32 @@ dataset:
   normalize_mode: meanstd
 
 policy:
+  state_dim: 14
+  action_dim: 14
   chunk_size: 50
+  relative_control: false  # 绝对关节目标 + 夹爪控制量
+
+lora:
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  train_action_heads: true  # 五个状态、动作与时间映射层全量更新
+
+training:
+  steps: 5000              # 优化器更新次数，不是帧数
+  batch_size: 4
+  accumulation: 2          # 单卡有效 batch size = 4 × 2 = 8
+  workers: 2
+  lr: 0.0001               # LoRA
+  head_lr: 0.00001         # 动作映射层
+  optimizer: adamw
+  weight_decay: 0.01
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  scheduler: cosine        # cosine / linear / constant_with_warmup
+  precision: bf16
+  seed: 0
+
+checkpoint:
+  save_steps: 500
+  output_dir: ../checkpoints/demavla_hex_expert_lora

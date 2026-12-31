@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -20,49 +21,179 @@ from training_DeMaVLA.expert_checkpoint import (
 )
 from training_DeMaVLA.lora_utils import HEADS
 
+# Defaults also allow older dataset-only YAML files to run unchanged.
+DEFAULTS = {
+    "model": {
+        "base": Path("../models/DeMaVLA/pretrain"),
+        "qwen": Path("../models/Qwen3-VL-4B-Instruct"),
+    },
+    "lora": {"rank": 16, "alpha": 32.0, "dropout": 0.05},
+    "training": {
+        "steps": 5000,
+        "batch_size": 4,
+        "accumulation": 2,
+        "workers": 2,
+        "seed": 0,
+        "lr": 1e-4,
+        "head_lr": 1e-5,
+        "weight_decay": 0.01,
+        "warmup_ratio": 0.05,
+        "max_grad_norm": 1.0,
+        "scheduler": "cosine",
+    },
+    "checkpoint": {
+        "save_steps": 500,
+        "output_dir": Path("../checkpoints/demavla_hex_expert_lora"),
+    },
+}
+# These are invariants of this training mode, not switches to full fine-tuning.
+FIXED = {
+    "model": {"freeze_backbone": True, "freeze_vision": True, "stop_gradient": True},
+    "policy": {
+        "state_dim": 14,
+        "action_dim": 14,
+        "relative_control": False,
+        "chunk_size": 50,
+    },
+    "lora": {"train_action_heads": True},
+    "training": {"optimizer": "adamw", "precision": "bf16"},
+}
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", type=Path, required=True)
-    parser.add_argument("--qwen", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+
+def parse_args(argv=None):
+    """Resolve explicit CLI flags over YAML over the legacy defaults."""
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--data-cfg", type=Path, default=Path("yaml/cfg_hex_parallel.yaml")
     )
     parser.add_argument("--resume", type=Path)
-    parser.add_argument("--steps", type=int, default=5000)
-    parser.add_argument("--save-steps", type=int, default=500)
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--accumulation", type=int, default=2)
-    parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--rank", type=int, default=16)
-    parser.add_argument("--alpha", type=float, default=32)
-    parser.add_argument("--dropout", type=float, default=0.05)
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--head-lr", type=float, default=1e-5)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--print-config",
+        action="store_true",
+        help="Show resolved settings and exit before loading weights or data",
+    )
+    for fields in DEFAULTS.values():
+        for key, default in fields.items():
+            flag = "output" if key == "output_dir" else key.replace("_", "-")
+            parser.add_argument(
+                f"--{flag}", type=type(default), default=argparse.SUPPRESS
+            )
+    args = parser.parse_args(argv)
+    try:
+        cfg = yaml.safe_load(args.data_cfg.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("dataset"), dict):
+        parser.error("Expected a YAML mapping with a dataset section")
+    unknown = set(cfg) - set(DEFAULTS) - set(FIXED) - {"dataset"}
+    if unknown:
+        parser.error(f"Unknown config sections: {unknown}")
+    for section in sorted(DEFAULTS.keys() | FIXED.keys()):
+        values = cfg.get(section, {})
+        fields = DEFAULTS.get(section, {})
+        fixed = FIXED.get(section, {})
+        if not isinstance(values, dict):
+            parser.error(f"{section} must be a mapping")
+        unknown = set(values) - set(fields) - set(fixed)
+        if unknown:
+            parser.error(f"Unknown {section} settings: {unknown}")
+        for key, expected in fixed.items():
+            value = values.get(key, expected)
+            if type(value) is not type(expected) or value != expected:
+                parser.error(f"HEX expert LoRA requires {section}.{key}={expected}")
+        for key, default in fields.items():
+            dest = "output" if key == "output_dir" else key
+            if hasattr(args, dest):
+                continue
+            value = values.get(key, default)
+            if (
+                isinstance(value, bool)
+                or value is None
+                or (isinstance(default, int) and isinstance(value, float))
+            ):
+                parser.error(f"Invalid {section}.{key}: {value}")
+            try:
+                setattr(args, dest, type(default)(value))
+            except (ValueError, TypeError):
+                parser.error(f"Invalid {section}.{key}: {value}")
+    if any(isinstance(v, float) and not math.isfinite(v) for v in vars(args).values()):
+        parser.error("Training parameters must be finite")
     if (
         min(
             args.steps,
             args.save_steps,
             args.batch_size,
             args.accumulation,
+            args.rank,
             args.lr,
             args.head_lr,
+            args.alpha,
+            args.max_grad_norm,
         )
         <= 0
-        or args.workers < 0
     ):
-        parser.error("Training sizes and learning rates must be positive; workers >= 0")
+        parser.error(
+            "Steps, batch sizes, rank, alpha, learning rates and max_grad_norm must be positive"
+        )
+    if min(args.workers, args.weight_decay) < 0 or not (
+        0 <= args.warmup_ratio < 1 and 0 <= args.dropout < 1
+    ):
+        parser.error(
+            "workers and weight_decay must be nonnegative; warmup_ratio and dropout must be in [0, 1)"
+        )
+    if args.scheduler not in ("linear", "cosine", "constant_with_warmup"):
+        parser.error("scheduler must be linear, cosine or constant_with_warmup")
+    dataset = cfg["dataset"]
+    if dataset.get("episodes") is not None:
+        parser.error("HEX LoRA uses the full dataset; dataset.episodes must be null")
+    if dataset.get("normalize_mode", "meanstd") != "meanstd":
+        parser.error("HEX LoRA requires dataset.normalize_mode=meanstd")
+    args.dataset_config = {"dataset": dataset, "policy": FIXED["policy"].copy()}
     return args
 
 
-def load_data(path: Path):
+def effective_config(args):
+    """Show the effective settings using the same sections as the input YAML."""
+    result = {"data_cfg": str(args.data_cfg), **args.dataset_config}
+    for section, fields in DEFAULTS.items():
+        values = FIXED.get(section, {}).copy()
+        for key in fields:
+            value = getattr(args, "output" if key == "output_dir" else key)
+            values[key] = str(value) if isinstance(value, Path) else value
+        result[section] = values
+    if args.resume:
+        result["resume"] = str(args.resume)
+    return result
+
+
+def training_settings(args, frames):
+    """Record effective values rather than overridden YAML defaults."""
+    settings = {
+        k: str(v.resolve()) if isinstance(v, Path) else v
+        for k, v in vars(args).items()
+        if k not in ("resume", "output", "workers", "save_steps", "print_config")
+    }
+    return {**settings, "frames": frames}
+
+
+def resume_settings(previous):
+    """Fill in values that were hardcoded in older checkpoint versions."""
+    for key in ("weight_decay", "warmup_ratio", "max_grad_norm", "scheduler"):
+        previous.setdefault(key, DEFAULTS["training"][key])
+    data = previous["dataset_config"]
+    previous["dataset_config"] = {
+        "dataset": data["dataset"],
+        "policy": {**FIXED["policy"], **data["policy"]},
+    }
+    return previous
+
+
+def load_data(path: Path, cfg=None):
     """Load the single HEX dataset directly: never silently retry broken video samples."""
     from data_utils.get_dataset import make_dataset
 
-    cfg = yaml.safe_load(path.read_text())
+    if cfg is None:
+        cfg = yaml.safe_load(path.read_text())
     ds = cfg["dataset"]
     roots = ds["root"]
     if not isinstance(roots, list) or len(roots) != 1 or "hex_towel" not in roots[0]:
@@ -121,7 +252,7 @@ def prepare_batch(batch, cameras, device):
     return inputs
 
 
-def make_optimizer(policy, lr, head_lr):
+def make_optimizer(policy, lr, head_lr, weight_decay=0.01):
     groups = {"lora": [], "heads": []}
     for name, parameter in policy.named_parameters():
         if not parameter.requires_grad:
@@ -142,7 +273,7 @@ def make_optimizer(policy, lr, head_lr):
             {"params": groups["lora"], "lr": lr},
             {"params": groups["heads"], "lr": head_lr},
         ],
-        weight_decay=0.01,
+        weight_decay=weight_decay,
     )
 
 
@@ -163,25 +294,23 @@ def check_gradients(policy):
 
 
 def run(args):
-    from transformers import AutoProcessor, get_cosine_schedule_with_warmup
+    if args.print_config:
+        print(yaml.safe_dump(effective_config(args), sort_keys=False), end="")
+        return
+    from transformers import AutoProcessor, get_scheduler
 
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("HEX LoRA training needs one BF16-capable CUDA GPU")
     torch.manual_seed(args.seed)
     if args.output.exists() and any(args.output.iterdir()) and not args.resume:
         raise FileExistsError("Use a fresh --output or resume an existing checkpoint")
-    dataset, stats, cfg = load_data(args.data_cfg)
+    dataset, stats, cfg = load_data(args.data_cfg, args.dataset_config)
     settings = {"rank": args.rank, "alpha": args.alpha, "dropout": args.dropout}
-    training = {
-        k: str(v.resolve()) if isinstance(v, Path) else v
-        for k, v in vars(args).items()
-        if k not in ("resume", "output", "workers", "save_steps")
-    }
-    training.update(dataset_config=cfg, frames=len(dataset))
+    training = training_settings(args, len(dataset))
     if args.resume:
         previous = json.loads((args.resume / "training_config.json").read_text())
         if (
-            previous != training
+            resume_settings(previous) != training
             or settings != read_settings(args.resume)
             or stats != (args.resume / STATS).read_bytes()
         ):
@@ -195,9 +324,12 @@ def run(args):
     policy.processor = AutoProcessor.from_pretrained(str(args.qwen))
     prepare_expert(policy, settings)
     policy.train()
-    optimizer = make_optimizer(policy, args.lr, args.head_lr)
-    scheduler = get_cosine_schedule_with_warmup(
-        optimizer, int(args.steps * 0.05), args.steps
+    optimizer = make_optimizer(policy, args.lr, args.head_lr, args.weight_decay)
+    scheduler = get_scheduler(
+        args.scheduler,
+        optimizer,
+        num_warmup_steps=int(args.steps * args.warmup_ratio),
+        num_training_steps=args.steps,
     )
     start = 0
     if args.resume:
@@ -240,7 +372,9 @@ def run(args):
             total += loss.item()
         if step == start + 1:
             check_gradients(policy)
-        norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
+        norm = torch.nn.utils.clip_grad_norm_(
+            trainable, args.max_grad_norm, error_if_nonfinite=True
+        )
         optimizer.step()
         scheduler.step()
         if step <= 10 or step % 10 == 0 or step == args.steps:

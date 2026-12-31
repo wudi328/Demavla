@@ -18,7 +18,10 @@ from training_DeMaVLA.lora_utils import HEADS, TARGETS, merge_expert_lora
 from training_DeMaVLA.train_hex_lora import (
     check_gradients,
     make_optimizer,
+    parse_args,
+    resume_settings,
     sample_indices,
+    training_settings,
 )
 
 
@@ -46,6 +49,69 @@ def predict(policy, x):
     outputs = [layer.get_submodule(t)(x) for layer in layers for t in TARGETS]
     outputs.extend(getattr(model, name)(x) for name in HEADS)
     return torch.stack(outputs)
+
+
+class TestHexConfig(unittest.TestCase):
+    def parse(self, text, *flags):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run.yaml"
+            path.write_text(
+                "dataset: {root: [hex_towel]}\npolicy: {chunk_size: 50}\n" + text
+            )
+            return parse_args(["--data-cfg", str(path), *flags])
+
+    def test_cli_over_yaml_over_defaults(self):
+        args = self.parse(
+            "model: {base: my-base, qwen: my-qwen}\n"
+            "training: {steps: 45, lr: 2e-4, workers: 0, scheduler: linear, weight_decay: 0.03}\n"
+            "lora: {rank: 8}\ncheckpoint: {output_dir: out, save_steps: 3}",
+            "--steps",
+            "7",
+            "--qwen",
+            "override",
+        )
+        self.assertEqual(
+            (args.base, args.qwen, args.output),
+            (Path("my-base"), Path("override"), Path("out")),
+        )
+        self.assertEqual(
+            (args.steps, args.lr, args.workers, args.scheduler), (7, 2e-4, 0, "linear")
+        )
+        self.assertEqual((args.rank, args.save_steps, args.batch_size), (8, 3, 4))
+        self.assertEqual(args.weight_decay, 0.03)
+
+    def test_invalid_values(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        for invalid in [
+            "training: {batch_size: 0}",
+            "training: {warmup_ratio: 2}",
+            "lora: {rank: 1.5}",
+            "model: {freeze_backbone: false}",
+            "training: {lr: .nan}",
+            "training: {batc_size: 7}",
+        ]:
+            with (
+                self.subTest(invalid=invalid),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                self.parse(invalid)
+
+    def test_legacy_resume(self):
+        args = self.parse("")
+        settings = training_settings(args, 123)
+        old = copy.deepcopy(settings)
+        for key in ("scheduler", "weight_decay", "max_grad_norm", "warmup_ratio"):
+            del old[key]
+        old["dataset_config"]["policy"] = {"chunk_size": 50}
+        self.assertEqual(resume_settings(old), settings)
+        args.workers = 0
+        args.save_steps = 1
+        self.assertEqual(training_settings(args, 123), settings)
+        args.warmup_ratio = 0.3
+        self.assertNotEqual(training_settings(args, 123), settings)
 
 
 class TestExpertLoRA(unittest.TestCase):
