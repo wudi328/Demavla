@@ -59,7 +59,7 @@ from data_utils.lerobot_video_utils import (
     get_video_info,
 )
 
-Dataset_list = ["RoboCOIN", "RealSourceData", "midea", "xdof", "agibot", "robotwin"]
+Dataset_list = ["RoboCOIN", "RealSourceData", "midea", "xdof", "agibot", "robotwin", "hex_towel"]
 RoboCOIN_robot_list = ["Split_aloha", "Galbot_g1", "R1_Lite", "Cobot_Magic", "RMC-AIDA-L", "Tianqin_A2"]
 
 def Normalize_func(input, stat, mode="meanstd"):
@@ -924,6 +924,48 @@ class LeRobotDataset(torch.utils.data.Dataset):
             new_item['reasoning'] = item['task']
             new_item['is_s1'] = torch.tensor([False])
             new_item['is_vl_data'] = False
+
+        elif dataset_name == "hex_towel":
+            if self.global_stats_json is not None:
+                with open(self.global_stats_json) as f:
+                    norm_stats = json.load(f)
+            else:
+                norm_stats = self.meta.stats
+                print("use stats in dataset")
+
+            item['action'] = Normalize_func(item['action'], norm_stats["action"], self.normalize_mode)
+            item['observation.state'] = Normalize_func(
+                item['observation.state'], norm_stats["observation.state"], self.normalize_mode
+            )
+
+            item['observation.images.cam_high'] = F.resize(
+                item['observation.images.cam_high'],
+                size=(224, 224),
+                antialias=True,
+            )
+            item['observation.images.cam_right_wrist'] = F.resize(
+                item['observation.images.cam_right_wrist'],
+                size=(224, 224),
+                antialias=True,
+            )
+            item['observation.images.cam_left_wrist'] = F.resize(
+                item['observation.images.cam_left_wrist'],
+                size=(224, 224),
+                antialias=True,
+            )
+
+            new_item = {
+                'observation.images.cam_high': item['observation.images.cam_high'],
+                'observation.images.cam_right_wrist': item['observation.images.cam_right_wrist'],
+                'observation.images.cam_left_wrist': item['observation.images.cam_left_wrist'],
+                'observation.state': item['observation.state'],
+                'action': item['action'],
+                'action_is_pad': item['action_is_pad'],
+                'task': item['task'],
+                'reasoning': item['task'],
+                'is_s1': torch.tensor([False]),
+                'is_vl_data': False,
+            }
 
         action = torch.zeros(50,32)
         action[:,:new_item['action'].shape[-1]] = new_item['action']

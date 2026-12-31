@@ -192,7 +192,7 @@ class DeMaVLAPolicy(PreTrainedModel):
             in_episode_bound = 1 - actions_is_pad
             losses = losses * in_episode_bound.unsqueeze(-1)
 
-        losses = losses[:, :, : 20]
+        losses = losses[:, :, : self.config.action_dim]
         loss = losses.mean()
         
         ret_loss = {

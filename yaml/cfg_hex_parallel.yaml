@@ -1,0 +1,12 @@
+# Run from the DeMaVLA repository root. Keep root a list for meanstd routing.
+dataset:
+  root:
+    - ../datasets/hex_towel_parallel
+  episodes: null
+  video_backend: pyav_direct
+  training_stage: stage2
+  global_stats_json: ../datasets/hex_towel_parallel/hex_towel_stats.json
+  normalize_mode: meanstd
+
+policy:
+  chunk_size: 50

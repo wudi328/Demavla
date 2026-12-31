@@ -1,0 +1,14 @@
+# Dual-hex Towel-MuJoCo dataset config for DeMaVLA fine-tuning
+# Note: directory path must contain "hex_towel" so LeRobotDataset selects the
+# 14-DoF joint-space normalization branch.
+dataset:
+  root:
+    - "/path/to/datasets/hex_towel"
+  episodes: null
+  video_backend: "torchcodec"
+  training_stage: "stage2"
+  global_stats_json: "/path/to/datasets/hex_towel/hex_towel_stats.json"
+  normalize_mode: "meanstd"
+
+policy:
+  chunk_size: 50

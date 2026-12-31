@@ -65,6 +65,25 @@ def decode_video_frames(
     """
     if backend is None:
         backend = get_safe_default_codec()
+    if backend == "pyav_direct":
+        # torchvision >= 0.24 removed VideoReader. Seek to a preceding keyframe
+        # and check PTS rather than silently pairing the wrong image with an action.
+        frames = []
+        with av.open(str(video_path)) as container:
+            stream = container.streams.video[0]
+            stream.thread_count = 1
+            for timestamp in timestamps:
+                container.seek(int(timestamp / stream.time_base), stream=stream)
+                for frame in container.decode(stream):
+                    if frame.time < timestamp - tolerance_s:
+                        continue
+                    if abs(frame.time - timestamp) > tolerance_s:
+                        raise ValueError(f"Bad frame time {frame.time} for {timestamp} in {video_path}")
+                    frames.append(torch.from_numpy(frame.to_ndarray(format="rgb24")))
+                    break
+                else:
+                    raise ValueError(f"Missing frame at {timestamp} in {video_path}")
+        return torch.stack(frames).permute(0, 3, 1, 2)
     if backend == "torchcodec":
         return decode_video_frames_torchcodec(video_path, timestamps, tolerance_s)
     elif backend in ["pyav", "video_reader"]:
